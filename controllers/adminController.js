@@ -13,6 +13,96 @@ function badRequest(res, message) { return res.status(400).json({ message }); }
 function unauthorized(res, message = "Unauthorized") { return res.status(401).json({ message }); }
 function notFound(res, message = "Not found") { return res.status(404).json({ message }); }
 function serverError(res, err, label) { console.error(label, err); return res.status(500).json({ message: "Server error" }); }
+/* -------------------- Bulk slot helpers (add these) -------------------- */
+function onlyISODate(d) {
+  const s = String(d || "").slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : "";
+}
+function onlyHHMM(t) {
+  const s = String(t || "").trim();
+  return /^\d{2}:\d{2}$/.test(s) ? s : "";
+}
+function uniqSortedHHMM(arr) {
+  const set = new Set(arr.map(onlyHHMM).filter(Boolean));
+  return [...set].sort();
+}
+
+/** Expand { month:"YYYY-MM", weekdays:[1..7] } to concrete YYYY-MM-DD list.
+ *  weekdays: 1=Mon .. 7=Sun. If omitted → all days in the month. */
+function expandMonthDays(month, weekdays) {
+  const m = String(month || "");
+  if (!/^\d{4}-\d{2}$/.test(m)) return [];
+  const [Y, M] = m.split("-").map(Number);      // e.g., 2025, 11
+  const want = Array.isArray(weekdays) && weekdays.length
+    ? new Set(weekdays.map(Number).filter(n => n >= 1 && n <= 7))
+    : null;
+
+  const days = [];
+  // Use UTC to avoid TZ drift
+  let d = new Date(Date.UTC(Y, M - 1, 1));
+  while (d.getUTCMonth() === M - 1) {
+    const dow = d.getUTCDay();         // Sun=0..Sat=6
+    const monBased = dow === 0 ? 7 : dow;
+    if (!want || want.has(monBased)) {
+      days.push(d.toISOString().slice(0, 10));
+    }
+    d.setUTCDate(d.getUTCDate() + 1);
+  }
+  return days;
+}
+
+/** Optionally generate a time grid {start:"09:00", end:"17:00", every:30} */
+function expandTimeRange(range) {
+  if (!range) return [];
+  const start = onlyHHMM(range.start);
+  const end   = onlyHHMM(range.end);
+  const step  = Number(range.every || 0);
+  if (!start || !end || !step || step <= 0) return [];
+
+  const toMin = (hhmm) => {
+    const [h, m] = hhmm.split(":").map(Number);
+    return h * 60 + m;
+  };
+  const toHHMM = (mins) => {
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return String(h).padStart(2, "0") + ":" + String(m).padStart(2, "0");
+    };
+
+  const out = [];
+  for (let t = toMin(start); t < toMin(end); t += step) {
+    out.push(toHHMM(t));
+  }
+  return out;
+}
+
+/** Build the final list of days:
+ *  - days[] OR
+ *  - month + optional weekdays[] OR
+ *  - single day
+ */
+function resolveDaysFromBody(body) {
+  const days = new Set();
+
+  // explicit days[]
+  if (Array.isArray(body.days)) {
+    body.days.map(onlyISODate).filter(Boolean).forEach((d) => days.add(d));
+  }
+
+  // month + weekdays
+  if (body.month) {
+    const monthDays = expandMonthDays(body.month, body.weekdays);
+    monthDays.forEach((d) => days.add(d));
+  }
+
+  // legacy/single day
+  if (body.day) {
+    const d = onlyISODate(body.day);
+    if (d) days.add(d);
+  }
+
+  return [...days].sort();
+}
 
 /* ---------------------- GET all admins (safe fields) ------------------ */
 export const getAllAdmins = async (_req, res) => {
@@ -286,83 +376,124 @@ export const listDoctorSlots = async (req, res) => {
 
 // PUT /api/admins/doctor/:id/slots   { day:'YYYY-MM-DD', times:['HH:MM',...], capacity?:1 }
 // PUT /api/admins/doctor/:id/slots   { day:'YYYY-MM-DD', times:['HH:MM',...], capacity?:1 }
+// PUT /api/admins/doctor/:id/slots
+// Accepts any of the following bodies:
+//  A) { days:["2025-11-03","2025-11-04",...], times:["09:00","09:30"], capacity?:1, replace?:true }
+//  B) { month:"2025-11", weekdays:[1,2,3,4,5], times:["09:00","09:30"], capacity?:1, replace?:false }
+//  C) { day:"2025-11-03", times:["09:00","09:30"], capacity?:1 }  // legacy
+//  D) { days:[...], slot_range:{start:"09:00", end:"17:00", every:30}, capacity?:1, replace?:true }
 export const setDoctorSlots = async (req, res) => {
   const doctorId = Number(req.params.id);
-  const day = String(req.body.day || "").slice(0, 10);
-  let times = Array.isArray(req.body.times) ? req.body.times : [];
-  const capacity = Number.isFinite(+req.body.capacity) && +req.body.capacity > 0 ? +req.body.capacity : 1;
-
   if (!Number.isFinite(doctorId) || doctorId <= 0) return badRequest(res, "Invalid doctor id");
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return badRequest(res, "Invalid 'day' (use YYYY-MM-DD)");
 
-  // keep only HH:MM
-  times = times.map((t) => String(t).trim()).filter((t) => /^\d{2}:\d{2}$/.test(t));
+   const commit = String(req.body?.commit || "").toLowerCase() === "true";
+  if (!commit) return badRequest(res, "Missing commit flag (commit=true).");
+
+  // Resolve days (supports day, days[], or month+weekdays):
+  const days = resolveDaysFromBody(req.body);
+  // Resolve times: either explicit list or generated from slot_range:
+  let times = Array.isArray(req.body.times) ? req.body.times : [];
+  if (!times.length && req.body.slot_range) {
+    times = expandTimeRange(req.body.slot_range);
+  }
+  times = uniqSortedHHMM(times);
+
+  const capacity = Number.isFinite(+req.body.capacity) && +req.body.capacity > 0 ? +req.body.capacity : 1;
+  const replace  = String(req.body.replace ?? "").toLowerCase() === "true";
+
+  // Guards for your requirements
+  if (!times.length) {
+    return badRequest(res, "Select at least one time (times[] or slot_range).");
+  }
+  if (!days.length) {
+    return badRequest(res, "Select at least one date (day/days[] or month+weekdays).");
+  }
 
   const client = await pool.connect();
+  const perDaySummary = {};
+
   try {
     await client.query("BEGIN");
 
-    // Read existing rows for that day
-    const { rows: existingRows } = await client.query(
-      `
-      SELECT to_char(start_time,'HH24:MI') AS t, is_booked
-      FROM ${TABLE_SLOTS}
-      WHERE doctor_id=$1 AND day=$2::date
-      `,
-      [doctorId, day]
-    );
-
-    const booked   = new Set(existingRows.filter(r => r.is_booked).map(r => r.t));
-    const unbooked = new Set(existingRows.filter(r => !r.is_booked).map(r => r.t));
-    const desired  = new Set(times);
-
-    const toInsert = [...desired].filter(t => !unbooked.has(t) && !booked.has(t));
-    const toDelete = [...unbooked].filter(t => !desired.has(t));
-
-    let deleted = 0;
-    if (toDelete.length) {
-      const placeholders = toDelete.map((_, i) => `$${i + 3}`).join(",");
-      const resp = await client.query(
+    for (const day of days) {
+      // Read existing for the day
+      const { rows: existingRows } = await client.query(
         `
-        DELETE FROM ${TABLE_SLOTS}
-        WHERE doctor_id=$1 AND day=$2::date
-          AND is_booked=false
-          AND to_char(start_time,'HH24:MI') IN (${placeholders})
+        SELECT to_char(start_time,'HH24:MI') AS t, COALESCE(is_booked,false) AS is_booked
+          FROM ${TABLE_SLOTS}
+         WHERE doctor_id=$1 AND day=$2::date
         `,
-        [doctorId, day, ...toDelete]
+        [doctorId, day]
       );
-      deleted = resp.rowCount;
-    }
 
-    if (toInsert.length) {
-      const params = [doctorId, day];
-      let idx = 3;
-      const values = toInsert.map((t) => {
-        params.push(t, capacity);
-        const v = `($1,$2::date,$${idx}::time,($${idx}::time + interval '30 minutes')::time,$${idx+1},false)`;
-        idx += 2;
-        return v;
-      });
+      const booked   = new Set(existingRows.filter(r => r.is_booked).map(r => r.t));
+      const unbooked = new Set(existingRows.filter(r => !r.is_booked).map(r => r.t));
 
-      await client.query(
-        `
-        INSERT INTO ${TABLE_SLOTS}
-          (doctor_id, day, start_time, end_time, capacity, is_booked)
-        VALUES ${values.join(",")}
-        `,
-        params
-      );
+      const desired  = new Set(times);
+      const toInsert = [...desired].filter(t => !unbooked.has(t) && !booked.has(t));
+      const toDelete = replace ? [...unbooked].filter(t => !desired.has(t)) : [];
+
+      let deleted = 0;
+      if (toDelete.length) {
+        const placeholders = toDelete.map((_, i) => `$${i + 3}`).join(",");
+        const resp = await client.query(
+          `
+          DELETE FROM ${TABLE_SLOTS}
+           WHERE doctor_id=$1 AND day=$2::date
+             AND is_booked=false
+             AND to_char(start_time,'HH24:MI') IN (${placeholders})
+          `,
+          [doctorId, day, ...toDelete]
+        );
+        deleted = resp.rowCount;
+      }
+
+      if (toInsert.length) {
+        const params = [doctorId, day];
+        let idx = 3;
+        const values = toInsert.map((t) => {
+          params.push(t, capacity);
+          const v = `($1,$2::date,$${idx}::time,($${idx}::time + interval '30 minutes')::time,$${idx+1},false,NULL,NULL)`;
+          idx += 2;
+          return v;
+        });
+
+        // Include hold fields to keep semantics aligned with waitlist/holds
+        await client.query(
+          `
+          INSERT INTO ${TABLE_SLOTS}
+            (doctor_id, day, start_time, end_time, capacity, is_booked, hold_patient_id, hold_expires_at)
+          VALUES ${values.join(",")}
+          ON CONFLICT (doctor_id, day, start_time) DO NOTHING
+          `,
+          params
+        );
+      }
+
+      perDaySummary[day] = { inserted: toInsert.length, deleted };
     }
 
     await client.query("COMMIT");
-    return res.json({ message: "Slots saved", day, inserted: toInsert.length, deleted });
+    const totalDays = Object.keys(perDaySummary).length;
+    const inserted = Object.values(perDaySummary).reduce((a,b)=>a + b.inserted, 0);
+    const deleted  = Object.values(perDaySummary).reduce((a,b)=>a + b.deleted, 0);
+
+    return res.json({
+      message: "Slots saved",
+      doctor_id: doctorId,
+      total_days: totalDays,
+      inserted,
+      deleted,
+      per_day: perDaySummary
+    });
   } catch (err) {
     await client.query("ROLLBACK");
-    return serverError(res, err, "setDoctorSlots:");
+    return serverError(res, err, "setDoctorSlots(bulk)");
   } finally {
     client.release();
   }
 };
+
 
 
 // DELETE /api/admins/doctor/:id/slots?day=YYYY-MM-DD&time=HH:MM (optional)
